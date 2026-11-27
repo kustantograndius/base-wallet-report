@@ -1891,6 +1891,14 @@ function b64EncodeJson(obj: unknown): string {
   return btoa(bin);
 }
 
+// CORS: browser clients on other origins must be able to read the
+// catalog, the 402 challenges and paid results, and preflight must succeed.
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Expose-Headers":
+    "payment-required, payment-response, x402-price",
+};
+
 function sendJson(
   code: number,
   obj: unknown,
@@ -1898,7 +1906,11 @@ function sendJson(
 ): Response {
   return new Response(JSON.stringify(obj), {
     status: code,
-    headers: { "Content-Type": "application/json", ...extraHeaders },
+    headers: {
+      "Content-Type": "application/json",
+      ...CORS_HEADERS,
+      ...extraHeaders,
+    },
   });
 }
 
@@ -1979,6 +1991,20 @@ async function servePaidEndpoint(
 async function handler(req: Request): Promise<Response> {
   const u = new URL(req.url);
   console.log("[svc]", req.method, u.pathname + u.search);
+  if (req.method === "OPTIONS") {
+    // CORS preflight: reflect the requested headers, allow the read-only GET surface.
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, OPTIONS",
+        "Access-Control-Allow-Headers":
+          req.headers.get("Access-Control-Request-Headers") ??
+          "Content-Type, PAYMENT-SIGNATURE, X-Payment-Tx, X-Payment, Authorization",
+        "Access-Control-Max-Age": "86400",
+      },
+    });
+  }
   if (req.method !== "GET") {
     return sendJson(404, { error: "not found" });
   }
@@ -2024,7 +2050,10 @@ async function handler(req: Request): Promise<Response> {
   if (u.pathname === "/llms.txt") {
     return new Response(llmsTxt(u.origin), {
       status: 200,
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+        "Access-Control-Allow-Origin": "*",
+    },
     });
   }
   if (u.pathname === "/openapi.json") {
