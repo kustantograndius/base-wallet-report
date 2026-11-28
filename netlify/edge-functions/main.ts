@@ -1,7 +1,9 @@
 // Cindy Livia — paid x402 data services for humans and AI agents.
 //
 // *** LIVE DEPLOYMENT — facilitator switch, deployed 2026-11-19. ***
-// Adds discovery extensions (extensions.bazaar in every 402) and a standard
+// Adds discovery extensions (extensions.bazaar in every 402), the x402
+// builder-code extension (extensions.builder-code in every 402 — ERC-8021
+// settlement attribution; added 2026-11-23) and a standard
 // x402 payment path that settles through a configurable facilitator,
 // alongside the legacy direct-transfer proof path (unchanged). The default
 // facilitator is the KEYLESS PayAI Facilitator (free tier, no account/API
@@ -1610,6 +1612,90 @@ function bazaarExtension(service: ServiceDef) {
   };
 }
 
+// --- Builder Code attribution (x402 builder-code extension, ERC-8021) ---
+//
+// Base Builder Code for this service's operator wallet (PAY_TO), obtained
+// from the official agent registration API — POST
+// https://api.base.dev/v1/agents/builder-codes with { walletAddress }
+// (no authentication; docs.base.org "Builder Codes for Agent Developers").
+// The endpoint is idempotent: the same wallet always returns the same
+// code. Registered 2026-11-23. Declaring the code in every 402 is also
+// the documented first step toward Base Builder Grant eligibility
+// (docs.base.org "Builders": "The first step to be eligible for grants is
+// to integrate Builder Codes").
+const BUILDER_CODE = "bc_688jpx6q";
+const BUILDER_CODE_PATTERN = /^[a-z0-9_]{1,32}$/;
+// Combined client + server `s` budget in one payment payload (spec:
+// MAX_CLIENT_SERVICE_CODES 5 + MAX_SERVER_SERVICE_CODES 5 = 10).
+const MAX_COMBINED_SERVICE_CODES = 10;
+
+// Declaration placed in every PaymentRequired (402) under
+// extensions["builder-code"] — byte-for-byte the shape the reference
+// declareBuilderCodeExtension(BUILDER_CODE) returns (spec:
+// x402-foundation/x402 specs/extensions/builder_code.md). We declare no
+// server service codes of our own, so `info` carries only `a`.
+function builderCodeExtension() {
+  return {
+    info: { a: BUILDER_CODE },
+    schema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {
+        a: {
+          type: "string",
+          pattern: "^[a-z0-9_]{1,32}$",
+          description: "App builder code",
+        },
+        w: {
+          type: "string",
+          pattern: "^[a-z0-9_]{1,32}$",
+          description: "Wallet builder code",
+        },
+        s: {
+          type: "array",
+          items: { type: "string", pattern: "^[a-z0-9_]{1,32}$" },
+          description: "Service builder codes",
+        },
+      },
+      additionalProperties: false,
+    },
+  };
+}
+
+// Build the builder-code entry of a PaymentPayload we forward to the
+// facilitator. `a` is always our declared app code (the resource server
+// is the source of truth for `a`; a client echo is expected to repeat it,
+// never replace it). Client-supplied `s` entries (bare string or array)
+// are preserved after format validation, dedupe, and the combined-budget
+// cap. `w` and `m` are facilitator-authored at settlement and are never
+// set here. A facilitator that implements the builder-code extension
+// (BuilderCodeFacilitatorExtension) reads this entry and appends the
+// ERC-8021 Schema 2 suffix to the settlement calldata; a facilitator
+// without the extension simply ignores it, so this is safe to always send.
+// deno-lint-ignore no-explicit-any
+function builderCodePayloadEntry(clientExtensions: any) {
+  const raw = clientExtensions?.["builder-code"];
+  const sRaw: unknown[] = Array.isArray(raw?.s)
+    ? raw.s
+    : typeof raw?.s === "string"
+    ? [raw.s]
+    : [];
+  const s: string[] = [];
+  for (const c of sRaw) {
+    if (
+      typeof c === "string" && BUILDER_CODE_PATTERN.test(c) &&
+      !s.includes(c)
+    ) {
+      s.push(c);
+    }
+    if (s.length >= MAX_COMBINED_SERVICE_CODES) break;
+  }
+  // deno-lint-ignore no-explicit-any
+  const entry: any = { a: BUILDER_CODE };
+  if (s.length) entry.s = s;
+  return entry;
+}
+
 function b64DecodeJson(text: string): unknown {
   const bin = atob(text);
   const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
@@ -1739,6 +1825,9 @@ async function facilitatorGate(
   const fUrl = facilitatorUrl();
   // Clients are expected to echo resource + extensions from the 402. Fill
   // them from our own declaration when absent so discovery can catalog.
+  // Same for builder-code: our app code `a` is always set (we are its
+  // source of truth); client service codes `s` are preserved after
+  // validation (see builderCodePayloadEntry).
   payload.resource = {
     url: resourceUrl,
     description: service.description,
@@ -1749,6 +1838,7 @@ async function facilitatorGate(
   payload.extensions = {
     ...(payload.extensions ?? {}),
     bazaar: bazaarExtension(service),
+    "builder-code": builderCodePayloadEntry(payload.extensions),
   };
   const body = JSON.stringify({
     x402Version: 2,
@@ -1838,7 +1928,10 @@ function challenge(
       maxTimeoutSeconds: 600,
       extra: { name: "USD Coin", version: "2" },
     }],
-    extensions: { bazaar: bazaarExtension(service) },
+    extensions: {
+      bazaar: bazaarExtension(service),
+      "builder-code": builderCodeExtension(),
+    },
     proof:
       "Standard x402: sign the accepts[0] payment (EIP-3009) and retry with " +
       "header 'PAYMENT-SIGNATURE: <base64 payload>'; settlement runs through " +
@@ -1879,6 +1972,11 @@ function llmsTxt(origin: string): string {
     "resources are cataloged after a settled payment by the settling " +
     "facilitator's discovery catalog (CDP Bazaar when settled via the CDP " +
     "Facilitator; the PayAI discovery catalog when settled via PayAI).",
+    "- Builder attribution: every 402 challenge also declares " +
+    "extensions.builder-code with app code " + BUILDER_CODE + " (ERC-8021); " +
+    "a facilitator implementing the x402 builder-code extension appends " +
+    "it to the settlement transaction calldata, attributing the payment " +
+    "to this service on-chain.",
     "",
   );
   return lines.join("\n");
@@ -1891,8 +1989,12 @@ function b64EncodeJson(obj: unknown): string {
   return btoa(bin);
 }
 
-// CORS: browser clients on other origins must be able to read the
+// CORS (added 2026-11-27, MandateMart Tahap 3): browser clients on other
+// origins (e.g. the MandateMart seller/buyer sites) must be able to read the
 // catalog, the 402 challenges and paid results, and preflight must succeed.
+// Access-Control-Expose-Headers lets browser x402 clients read the
+// PAYMENT-REQUIRED challenge header. Values only — no price/scheme/payTo
+// logic is affected.
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Expose-Headers":
@@ -1992,7 +2094,8 @@ async function handler(req: Request): Promise<Response> {
   const u = new URL(req.url);
   console.log("[svc]", req.method, u.pathname + u.search);
   if (req.method === "OPTIONS") {
-    // CORS preflight: reflect the requested headers, allow the read-only GET surface.
+    // CORS preflight: reflect the requested headers (payment headers differ
+    // per x402 client), allow the read-only GET surface of this API.
     return new Response(null, {
       status: 204,
       headers: {
@@ -2051,9 +2154,9 @@ async function handler(req: Request): Promise<Response> {
     return new Response(llmsTxt(u.origin), {
       status: 200,
       headers: {
-      "Content-Type": "text/plain; charset=utf-8",
+        "Content-Type": "text/plain; charset=utf-8",
         "Access-Control-Allow-Origin": "*",
-    },
+      },
     });
   }
   if (u.pathname === "/openapi.json") {
