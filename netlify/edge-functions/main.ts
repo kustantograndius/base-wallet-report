@@ -24,6 +24,7 @@
 // - GET /x402/ens-resolve?name=vitalik.eth | ?address=0x... ($0.003)
 // - GET /x402/gas-estimate ($0.002)
 // - GET /x402/contract-info?address=0x... ($0.005)
+// - GET /x402/token-verdict?address=0x... ($0.02)
 //
 // Granular on-chain read suite (Hunt C P1, prepared 2026-11-19): five
 // small single-purpose reads priced in the proven $0.002–0.005 band,
@@ -62,6 +63,8 @@ const GAS_PRICE_ATOMIC = 2000; // 0.002 USDC (gas-estimate)
 const GAS_PRICE_CENTS = 0.2;
 const INFO_PRICE_ATOMIC = 5000; // 0.005 USDC (contract-info)
 const INFO_PRICE_CENTS = 0.5;
+const VERDICT_PRICE_ATOMIC = 20000; // 0.02 USDC (token-verdict)
+const VERDICT_PRICE_CENTS = 2;
 const NETWORK = "eip155:8453";
 const RPCS = ["https://mainnet.base.org", "https://base-rpc.publicnode.com"];
 const TRANSFER_TOPIC =
@@ -131,6 +134,16 @@ const CONTRACT_INFO_DESCRIPTION =
   "implementation, admin, and beacon slots. GET " +
   "/x402/contract-info?address=0x... - price $0.005 USDC on Base " +
   "mainnet, paid per call with x402. Factual chain data only.";
+
+const TOKEN_VERDICT_DESCRIPTION =
+  "Base token verdict: a scored risk read (0-100: LOWER_RISK, CAUTION, " +
+  "or HIGH_RISK) for any Base token, combining live contract signals " +
+  "(proxy upgradeability, owner, ERC20 surface) with market signals " +
+  "(liquidity, pair age, 24h volume and price change). Use it as a " +
+  "fast pre-trade or due-diligence check. GET " +
+  "/x402/token-verdict?address=0x... - price $0.02 USDC on Base " +
+  "mainnet, paid per call with x402. Heuristic score from factual " +
+  "data, not financial advice.";
 
 interface ServiceDef {
   id: string;
@@ -394,6 +407,46 @@ const CONTRACT_INFO_SERVICE: ServiceDef = {
   },
 };
 
+const TOKEN_VERDICT_SERVICE: ServiceDef = {
+  id: "token-verdict",
+  name: "Base Token Verdict",
+  path: "/x402/token-verdict",
+  priceAtomic: VERDICT_PRICE_ATOMIC,
+  priceCents: VERDICT_PRICE_CENTS,
+  description: TOKEN_VERDICT_DESCRIPTION,
+  tags: ["base", "erc20", "token", "verdict", "risk", "due-diligence"],
+  exampleQueryParams: { address: USDC },
+  queryParamSchemas: { address: ADDRESS_SCHEMA },
+  requiredQueryParams: ["address"],
+  outputExample: {
+    service: "token-verdict",
+    address: USDC,
+    chain: "Base mainnet (eip155:8453)",
+    verdict: "LOWER_RISK",
+    score: 82,
+    name: "USD Coin",
+    symbol: "USDC",
+    signals: {
+      is_contract: true,
+      is_eip1967_proxy: true,
+      owner: null,
+      liquidity_usd: 12500000,
+      pair_age_days: 400,
+      volume_24h_usd: 9000000,
+      price_change_24h_pct: 0.01,
+    },
+    reasons: [
+      "Deep DEX liquidity ($12.5M across pairs).",
+      "Established market: oldest pair is 400 days old.",
+      "EIP-1967 proxy: contract logic is upgradeable by its admin.",
+    ],
+    disclaimer:
+      "Heuristic score from factual on-chain and market data; not financial advice and not a safety guarantee.",
+    served_by: "Cindy Livia — Base Token Verdict (x402)",
+    served_at_unix: 1763539200,
+  },
+};
+
 const SERVICES: ServiceDef[] = [
   WALLET_SERVICE,
   REWARD_PROOF_SERVICE,
@@ -403,6 +456,7 @@ const SERVICES: ServiceDef[] = [
   ENS_RESOLVE_SERVICE,
   GAS_ESTIMATE_SERVICE,
   CONTRACT_INFO_SERVICE,
+  TOKEN_VERDICT_SERVICE,
 ];
 
 function x402Block(service: ServiceDef) {
@@ -498,6 +552,27 @@ const OPENAPI = {
           },
         },
         "x-x402": x402Block(TOKEN_SNAPSHOT_SERVICE),
+      },
+    },
+    "/x402/token-verdict": {
+      get: {
+        summary: "Scored risk verdict for a Base token (contract + market signals)",
+        operationId: "tokenVerdict",
+        parameters: [{
+          name: "address",
+          in: "query",
+          required: true,
+          description: "The Base token contract address (0x-prefixed, 20-byte hex).",
+          schema: { type: "string", pattern: "^0x[0-9a-fA-F]{40}$" },
+        }],
+        responses: {
+          "200": { description: "Token verdict JSON (after x402 payment)." },
+          "402": {
+            description:
+              "x402 payment challenge: pay accepts[0], then retry with header 'X-Payment-Tx: <txHash>'.",
+          },
+        },
+        "x-x402": x402Block(TOKEN_VERDICT_SERVICE),
       },
     },
     "/x402/erc20-balance": {
@@ -1027,6 +1102,224 @@ async function tokenSnapshot(address: string) {
     },
     warnings,
     served_by: "Cindy Livia — Base Token Snapshot (x402)",
+    served_at_unix: Math.floor(Date.now() / 1000),
+  };
+}
+
+// --- Token verdict (scored risk read) -----------------------------------
+// Elite x402 sellers sell a decision, not raw rows: one verdict + score +
+// reasons. Signals are factual only: contract reads (proxy/owner/ERC20
+// surface) + DexScreener market reads (liquidity, pair age, volume, price
+// change). The score is a transparent heuristic, never a safety promise.
+
+interface VerdictSignals {
+  is_contract: boolean;
+  is_eip1967_proxy: boolean;
+  proxy_admin: string | null;
+  owner: string | null;
+  erc20_surface: boolean;
+  liquidity_usd: number | null;
+  pair_count: number | null;
+  pair_age_days: number | null;
+  volume_24h_usd: number | null;
+  price_change_24h_pct: number | null;
+  market_source: string;
+}
+
+// Pure scoring: deterministic from signals, exported for local tests.
+function scoreVerdict(s: VerdictSignals): {
+  score: number;
+  verdict: string;
+  reasons: string[];
+} {
+  const reasons: string[] = [];
+  if (!s.is_contract) {
+    return {
+      score: 0,
+      verdict: "HIGH_RISK",
+      reasons: ["No contract code at this address on Base."],
+    };
+  }
+  let score = 50;
+  const liq = s.liquidity_usd;
+  if (liq === null) {
+    score -= 10;
+    reasons.push("Market data unavailable; liquidity could not be verified.");
+  } else if (liq >= 100000) {
+    score += 15;
+    reasons.push(`Deep DEX liquidity ($${Math.round(liq).toLocaleString("en-US")} across pairs).`);
+  } else if (liq >= 10000) {
+    score += 10;
+    reasons.push(`Moderate DEX liquidity ($${Math.round(liq).toLocaleString("en-US")}).`);
+  } else if (liq >= 1000) {
+    score += 5;
+    reasons.push(`Thin DEX liquidity ($${Math.round(liq).toLocaleString("en-US")}); slippage risk on exit.`);
+  } else if (liq > 0) {
+    score -= 15;
+    reasons.push(`Very thin DEX liquidity ($${Math.round(liq).toLocaleString("en-US")}); exit may be impossible at size.`);
+  } else {
+    score -= 25;
+    reasons.push("No DEX liquidity found; the token may be untradeable.");
+  }
+  const age = s.pair_age_days;
+  if (age !== null) {
+    if (age >= 90) {
+      score += 10;
+      reasons.push(`Established market: oldest pair is ${Math.floor(age)} days old.`);
+    } else if (age >= 30) {
+      score += 5;
+      reasons.push(`Market is ${Math.floor(age)} days old.`);
+    } else if (age < 1) {
+      score -= 15;
+      reasons.push("Market is less than a day old; launch-window risk is highest.");
+    } else if (age < 7) {
+      score -= 10;
+      reasons.push(`Market is only ${Math.floor(age)} days old.`);
+    }
+  }
+  if (s.is_eip1967_proxy) {
+    score -= 10;
+    reasons.push(
+      "EIP-1967 proxy: contract logic is upgradeable" +
+        (s.proxy_admin ? " by its admin." : "."),
+    );
+    if (s.proxy_admin) score -= 5;
+  }
+  if (s.owner) {
+    score -= 5;
+    reasons.push("owner() is exposed and active; privileged functions may exist.");
+  } else {
+    score += 5;
+    reasons.push("No active owner() exposed (renounced or not implemented).");
+  }
+  if (s.erc20_surface) {
+    score += 5;
+    reasons.push("Standard ERC20 surface responds (name/symbol/decimals/supply).");
+  } else {
+    score -= 10;
+    reasons.push("ERC20 metadata incomplete; non-standard token surface.");
+  }
+  const vol = s.volume_24h_usd;
+  if (vol !== null && vol >= 10000) {
+    score += 5;
+    reasons.push(`Active trading: $${Math.round(vol).toLocaleString("en-US")} volume in 24h.`);
+  } else if (vol !== null && vol === 0 && (liq ?? 0) > 0) {
+    score -= 5;
+    reasons.push("Zero trading volume in the last 24h despite listed liquidity.");
+  }
+  const chg = s.price_change_24h_pct;
+  if (chg !== null && chg <= -50) {
+    score -= 10;
+    reasons.push(`Price fell ${Math.abs(chg).toFixed(1)}% in 24h (crash signal).`);
+  } else if (chg !== null && chg >= 200) {
+    score -= 5;
+    reasons.push(`Price rose ${chg.toFixed(1)}% in 24h (pump volatility).`);
+  }
+  score = Math.max(0, Math.min(100, score));
+  const verdict = score >= 70
+    ? "LOWER_RISK"
+    : score >= 45
+    ? "CAUTION"
+    : "HIGH_RISK";
+  return { score, verdict, reasons };
+}
+
+async function dexscreenerSignals(address: string): Promise<{
+  liquidity_usd: number | null;
+  pair_count: number | null;
+  pair_age_days: number | null;
+  volume_24h_usd: number | null;
+  price_change_24h_pct: number | null;
+}> {
+  const empty = {
+    liquidity_usd: null,
+    pair_count: null,
+    pair_age_days: null,
+    volume_24h_usd: null,
+    price_change_24h_pct: null,
+  };
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    const resp = await fetch(
+      `https://api.dexscreener.com/latest/dex/tokens/${address}`,
+      { signal: ctrl.signal },
+    );
+    clearTimeout(timer);
+    if (!resp.ok) return empty;
+    const data = await resp.json();
+    const pairs = (data?.pairs ?? []).filter(
+      (p: Record<string, unknown>) => p.chainId === "base",
+    );
+    if (!Array.isArray(pairs) || pairs.length === 0) {
+      return { ...empty, liquidity_usd: 0, pair_count: 0 };
+    }
+    let liq = 0;
+    let vol = 0;
+    let oldest: number | null = null;
+    let bestChg: number | null = null;
+    let bestLiq = -1;
+    for (const p of pairs) {
+      const l = Number(p?.liquidity?.usd ?? 0);
+      liq += Number.isFinite(l) ? l : 0;
+      const v = Number(p?.volume?.h24 ?? 0);
+      vol += Number.isFinite(v) ? v : 0;
+      const created = Number(p?.pairCreatedAt ?? 0);
+      if (created > 0 && (oldest === null || created < oldest)) {
+        oldest = created;
+      }
+      if (l > bestLiq) {
+        bestLiq = l;
+        const c = Number(p?.priceChange?.h24 ?? NaN);
+        bestChg = Number.isFinite(c) ? c : null;
+      }
+    }
+    return {
+      liquidity_usd: liq,
+      pair_count: pairs.length,
+      pair_age_days: oldest === null
+        ? null
+        : (Date.now() - oldest) / 86400000,
+      volume_24h_usd: vol,
+      price_change_24h_pct: bestChg,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+async function tokenVerdict(address: string) {
+  const [snap, market] = await Promise.all([
+    tokenSnapshot(address),
+    dexscreenerSignals(address),
+  ]);
+  const signals: VerdictSignals = {
+    is_contract: snap.is_contract,
+    is_eip1967_proxy: snap.proxy.is_eip1967_proxy,
+    proxy_admin: snap.proxy.admin,
+    owner: snap.owner,
+    erc20_surface: snap.decimals !== null && snap.total_supply_atomic !== null,
+    liquidity_usd: market.liquidity_usd,
+    pair_count: market.pair_count,
+    pair_age_days: market.pair_age_days,
+    volume_24h_usd: market.volume_24h_usd,
+    price_change_24h_pct: market.price_change_24h_pct,
+    market_source: "DexScreener public API (Base pairs)",
+  };
+  const { score, verdict, reasons } = scoreVerdict(signals);
+  return {
+    service: TOKEN_VERDICT_SERVICE.id,
+    address,
+    chain: "Base mainnet (eip155:8453)",
+    verdict,
+    score,
+    name: snap.name,
+    symbol: snap.symbol,
+    signals,
+    reasons,
+    disclaimer:
+      "Heuristic score from factual on-chain and market data; not financial advice and not a safety guarantee. Always verify the contract yourself before trading.",
+    served_by: "Cindy Livia — Base Token Verdict (x402)",
     served_at_unix: Math.floor(Date.now() / 1000),
   };
 }
@@ -2444,6 +2737,26 @@ async function handler(req: Request): Promise<Response> {
       return { kind: "ok", build: () => contractInfo(address) };
     });
   }
+  if (u.pathname === "/x402/token-verdict") {
+    const service = TOKEN_VERDICT_SERVICE;
+    return servePaidEndpoint(req, u, service, "token verdict", () => {
+      const address = u.searchParams.get("address") ?? "";
+      if (!address) {
+        return {
+          kind: "missing",
+          message:
+            "Payment proof received, but the request is missing ?address=0x... — resend with the token address to judge.",
+        };
+      }
+      if (!isAddress(address)) {
+        return {
+          kind: "invalid",
+          message: "address must be a 0x-prefixed 20-byte hex address",
+        };
+      }
+      return { kind: "ok", build: () => tokenVerdict(address) };
+    });
+  }
   return sendJson(404, { error: "not found" });
 }
 
@@ -2451,4 +2764,4 @@ async function handler(req: Request): Promise<Response> {
 export default handler;
 export const config = { path: "/*" };
 // Exported for local tests (test-granular.ts): pure functions, no I/O.
-export { keccak256Hex, namehash };
+export { keccak256Hex, namehash, scoreVerdict };
